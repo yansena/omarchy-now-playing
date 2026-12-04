@@ -1,0 +1,30 @@
+{
+  "panel.title": "Tocando agora",
+  "panel.nothingPlaying": "Nada tocando",
+  "panel.emptyHint": "Inicie uma mídia em qualquer aplicativo para controlá-la aqui.",
+  "panel.unknownTrack": "Faixa sem título",
+  "panel.unknownPlayer": "Reprodutor de mídia",
+  "panel.players": {
+    "one": "%1 reprodutor",
+    "many": "%1 reprodutores",
+    "other": "%1 reprodutores"
+  },
+  "panel.playing": "Tocando",
+  "panel.paused": "Pausado",
+  "panel.stopped": "Parado",
+  "panel.volume": "Volume",
+  "panel.volumePercent": "%1%",
+  "action.play": "Reproduzir",
+  "action.pause": "Pausar",
+  "action.previous": "Faixa anterior",
+  "action.next": "Próxima faixa",
+  "action.shuffleOn": "Aleatório: Ligado",
+  "action.shuffleOff": "Aleatório: Desligado",
+  "action.loopNone": "Repetir: Desligado",
+  "action.loopPlaylist": "Repetir: Tudo",
+  "action.loopTrack": "Repetir: Faixa",
+  "action.raisePlayer": "Focar %1",
+  "tooltip.idle": "Tocando agora — Nada tocando",
+  "tooltip.trackWithArtist": "%1 — %2",
+  "tooltip.withPlayer": "%1 (%2)"
+}

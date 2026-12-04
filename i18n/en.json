@@ -1,0 +1,29 @@
+{
+  "panel.title": "Now Playing",
+  "panel.nothingPlaying": "Nothing playing",
+  "panel.emptyHint": "Start playback in any media app to control it here.",
+  "panel.unknownTrack": "Untitled track",
+  "panel.unknownPlayer": "Media player",
+  "panel.players": {
+    "one": "%1 player",
+    "other": "%1 players"
+  },
+  "panel.playing": "Playing",
+  "panel.paused": "Paused",
+  "panel.stopped": "Stopped",
+  "panel.volume": "Volume",
+  "panel.volumePercent": "%1%",
+  "action.play": "Play",
+  "action.pause": "Pause",
+  "action.previous": "Previous track",
+  "action.next": "Next track",
+  "action.shuffleOn": "Shuffle: On",
+  "action.shuffleOff": "Shuffle: Off",
+  "action.loopNone": "Repeat: Off",
+  "action.loopPlaylist": "Repeat: All",
+  "action.loopTrack": "Repeat: Track",
+  "action.raisePlayer": "Focus %1",
+  "tooltip.idle": "Now Playing — Nothing playing",
+  "tooltip.trackWithArtist": "%1 — %2",
+  "tooltip.withPlayer": "%1 (%2)"
+}

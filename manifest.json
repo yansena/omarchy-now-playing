@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "id": "yansena.now-playing",
+  "name": "Now Playing",
+  "version": "1.0.0",
+  "author": "Yanderson Sena",
+  "description": "Displays the currently playing media on the bar and provides MPRIS playback controls, seek bar, volume, shuffle/repeat toggles, and player switching.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Now Playing",
+    "description": "Shows current media on the bar. Left click opens controls, middle click toggles play/pause, right click skips to next track, scroll switches tracks.",
+    "category": "Media",
+    "defaultSection": "centerBegin",
+    "allowMultiple": false,
+    "defaults": {
+      "maxLabelWidth": 180,
+      "showArtist": true,
+      "hideWhenIdle": false
+    },
+    "schema": [
+      {
+        "key": "maxLabelWidth",
+        "type": "integer",
+        "label": "Maximum bar label width (px)",
+        "min": 60,
+        "max": 400,
+        "step": 10,
+        "defaultValue": 180
+      },
+      {
+        "key": "showArtist",
+        "type": "boolean",
+        "label": "Show artist name on bar",
+        "defaultValue": true
+      },
+      {
+        "key": "hideWhenIdle",
+        "type": "boolean",
+        "label": "Hide bar widget when nothing is playing",
+        "defaultValue": false
+      }
+    ]
+  }
+}
