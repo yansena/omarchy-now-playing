@@ -1,26 +1,38 @@
 var MAX_PLAYERS = 16
+var MAX_SCAN_PLAYERS = 64
 var MAX_TITLE_LEN = 160
 var MAX_ARTIST_LEN = 120
 var MAX_ALBUM_LEN = 120
 var MAX_IDENTITY_LEN = 64
 var MAX_KEY_LEN = 160
 var MAX_TOOLTIP_LEN = 260
+var MAX_RAW_TEXT_LEN = 1024
 var MAX_ART_URL_LEN = 1024
+var MAX_ART_BYTES = 5 * 1024 * 1024
 var MIN_LABEL_WIDTH = 60
 var MAX_LABEL_WIDTH = 400
 var DEFAULT_LABEL_WIDTH = 180
 var MAX_DURATION_SEC = 86400 * 7
 
-// Strip ASCII control chars, collapse whitespace, and cap string length.
+// Bound raw input before running regexes, then strip ASCII control chars,
+// collapse whitespace, and cap string length.
 function sanitizePlainText(value, maxLen) {
   if (value === undefined || value === null) return ""
   var limit = (typeof maxLen === "number" && isFinite(maxLen) && maxLen > 0) ? Math.floor(maxLen) : MAX_TITLE_LEN
-  var text = String(value)
+  var raw = typeof value === "string" ? value : String(value)
+  var rawCap = Math.min(MAX_RAW_TEXT_LEN, Math.max(limit * 4, 64))
+  var wasRawCapped = raw.length > rawCap
+  if (wasRawCapped) raw = raw.slice(0, rawCap)
+
+  var text = raw
     .replace(/[\u0000-\u001F\u007F]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
-  if (text.length <= limit) return text
+
+  if (!wasRawCapped && text.length <= limit) return text
   if (limit <= 1) return text.slice(0, limit)
+  if (text.length === 0) return ""
+  if (text.length < limit) return text + "\u2026"
   return text.slice(0, limit - 1).replace(/\s+$/, "") + "\u2026"
 }
 
@@ -34,10 +46,12 @@ function neutralizeMarkup(value, maxLen) {
   return cleaned.replace(/</g, "\u2039").replace(/>/g, "\u203A")
 }
 
-// Allow only safe local file:// artwork URLs. Rejects remote http(s) trackers,
-// javascript/data URIs, control characters, and parent-directory traversal.
+// Allow only safe local file:// artwork URLs. Rejects oversized inputs before
+// trimming/decoding, remote http(s) trackers, javascript/data URIs, control
+// characters, and parent-directory traversal.
 function sanitizeArtUrl(rawUrl) {
   if (typeof rawUrl !== "string") return ""
+  if (rawUrl.length === 0 || rawUrl.length > MAX_ART_URL_LEN + 16) return ""
   var url = rawUrl.trim()
   if (url.length === 0 || url.length > MAX_ART_URL_LEN) return ""
   if (/[\u0000-\u001F\u007F\s]/.test(url)) return ""
@@ -53,6 +67,40 @@ function sanitizeArtUrl(rawUrl) {
   if (/[\u0000-\u001F\u007F]/.test(decoded)) return ""
   if (/(^|[\\/])\.\.([\\/]|$)/.test(decoded)) return ""
   return url
+}
+
+// Convert a validated file:/// artwork URL to a decoded local filesystem path
+// for stat verification without invoking a shell.
+function artFilePath(rawUrl) {
+  var url = sanitizeArtUrl(rawUrl)
+  if (!url) return ""
+  try {
+    var path = decodeURIComponent(url.slice("file://".length))
+    if (!path || path.charAt(0) !== "/") return ""
+    if (/[\u0000-\u001F\u007F]/.test(path)) return ""
+    if (/(^|[\\/])\.\.([\\/]|$)/.test(path)) return ""
+    return path
+  } catch (e) {
+    return ""
+  }
+}
+
+// Validate `stat -L -c '%f|%s' -- <path>` output: requires a regular file
+// (POSIX S_IFREG === 0x8000) with size in (0, maxBytes].
+function isAllowedArtStat(rawOutput, maxBytes) {
+  if (typeof rawOutput !== "string") return false
+  var line = rawOutput.slice(0, 64).trim()
+  var match = line.match(/^([0-9a-fA-F]{1,8})\|([0-9]{1,15})$/)
+  if (!match) return false
+
+  var mode = parseInt(match[1], 16)
+  var bytes = Number(match[2])
+  var cap = (typeof maxBytes === "number" && isFinite(maxBytes) && maxBytes > 0)
+    ? Math.floor(maxBytes)
+    : MAX_ART_BYTES
+
+  if ((mode & 0xf000) !== 0x8000) return false
+  return isFinite(bytes) && bytes > 0 && bytes <= cap
 }
 
 function clampLabelWidth(value) {
@@ -78,8 +126,8 @@ function clampVolume(value) {
 
 function isProxyPlayer(player) {
   if (!player) return false
-  var dbusName = String(player.dbusName || "").toLowerCase()
-  var desktopEntry = String(player.desktopEntry || "").toLowerCase()
+  var dbusName = sanitizePlainText(player.dbusName, MAX_KEY_LEN).toLowerCase()
+  var desktopEntry = sanitizePlainText(player.desktopEntry, MAX_IDENTITY_LEN).toLowerCase()
   return dbusName.indexOf("playerctld") !== -1 || desktopEntry === "playerctld"
 }
 
@@ -114,57 +162,122 @@ function sortLabel(player) {
   return sanitizePlainText(player.trackTitle || player.identity || player.desktopEntry || player.dbusName || "", MAX_TITLE_LEN).toLowerCase()
 }
 
+// Cap raw MPRIS player collection before connecting observers or scanning.
+function boundedPlayerList(players, maxCount) {
+  if (!players || typeof players.length !== "number") return []
+  var cap = (typeof maxCount === "number" && isFinite(maxCount) && maxCount > 0)
+    ? Math.floor(maxCount)
+    : MAX_SCAN_PLAYERS
+  var count = Math.min(players.length, cap)
+  var out = []
+  for (var i = 0; i < count; i++) {
+    if (players[i]) out.push(players[i])
+  }
+  return out
+}
+
+function makeCandidate(player) {
+  return {
+    player: player,
+    isPlaying: !!player.isPlaying,
+    hasTrack: hasTrackMetadata(player),
+    isProxy: isProxyPlayer(player),
+    label: sortLabel(player)
+  }
+}
+
+function compareCandidates(a, b) {
+  if (a.isPlaying !== b.isPlaying) return a.isPlaying ? -1 : 1
+  if (a.hasTrack !== b.hasTrack) return a.hasTrack ? -1 : 1
+  if (a.isProxy !== b.isProxy) return a.isProxy ? 1 : -1
+  if (a.label < b.label) return -1
+  if (a.label > b.label) return 1
+  return 0
+}
+
+// Bounded top-K selection over at most MAX_SCAN_PLAYERS entries.
+// Precomputes metadata keys once per player and never sorts more than MAX_PLAYERS items.
 function orderedPlayers(players) {
   if (!players || typeof players.length !== "number") return []
-  var list = []
-  for (var i = 0; i < players.length; i++) {
+  var scanLimit = Math.min(players.length, MAX_SCAN_PLAYERS)
+  var top = []
+
+  for (var i = 0; i < scanLimit; i++) {
     var p = players[i]
     if (!p) continue
     if (!hasAnyMetadata(p) && !playerCanControl(p)) continue
-    list.push(p)
+
+    var candidate = makeCandidate(p)
+    if (top.length === MAX_PLAYERS && compareCandidates(candidate, top[top.length - 1]) >= 0) {
+      continue
+    }
+
+    var insertAt = top.length
+    while (insertAt > 0 && compareCandidates(candidate, top[insertAt - 1]) < 0) {
+      insertAt -= 1
+    }
+    top.splice(insertAt, 0, candidate)
+    if (top.length > MAX_PLAYERS) top.pop()
   }
 
-  list.sort(function(a, b) {
-    if (!!a.isPlaying !== !!b.isPlaying) return a.isPlaying ? -1 : 1
-    if (hasTrackMetadata(a) !== hasTrackMetadata(b)) return hasTrackMetadata(a) ? -1 : 1
-    if (isProxyPlayer(a) !== isProxyPlayer(b)) return isProxyPlayer(a) ? 1 : -1
-    var la = sortLabel(a)
-    var lb = sortLabel(b)
-    if (la < lb) return -1
-    if (la > lb) return 1
-    return 0
-  })
-
-  if (list.length > MAX_PLAYERS) return list.slice(0, MAX_PLAYERS)
-  return list
+  var result = []
+  for (var j = 0; j < top.length; j++) result.push(top[j].player)
+  return result
 }
 
-function selectActivePlayer(players, preferredKey) {
-  var ordered = orderedPlayers(players)
-  if (ordered.length === 0) return null
+// Single-pass bounded count without sorting (used by IPC status while panel is closed).
+function countPlayers(players) {
+  if (!players || typeof players.length !== "number") return 0
+  var scanLimit = Math.min(players.length, MAX_SCAN_PLAYERS)
+  var count = 0
+  for (var i = 0; i < scanLimit; i++) {
+    var p = players[i]
+    if (!p) continue
+    if (!hasAnyMetadata(p) && !playerCanControl(p)) continue
+    count += 1
+    if (count >= MAX_PLAYERS) return MAX_PLAYERS
+  }
+  return count
+}
 
+// Single O(N) linear scan over at most MAX_SCAN_PLAYERS entries with zero sorting.
+function selectActivePlayer(players, preferredKey) {
+  if (!players || typeof players.length !== "number") return null
+  var scanLimit = Math.min(players.length, MAX_SCAN_PLAYERS)
   var pref = sanitizePlainText(preferredKey, MAX_KEY_LEN)
+
   var preferred = null
-  if (pref !== "") {
-    for (var i = 0; i < ordered.length; i++) {
-      if (playerKey(ordered[i]) === pref) {
-        preferred = ordered[i]
-        break
+  var bestPlaying = null
+  var bestOverall = null
+
+  for (var i = 0; i < scanLimit; i++) {
+    var p = players[i]
+    if (!p) continue
+    if (!hasAnyMetadata(p) && !playerCanControl(p)) continue
+
+    if (pref !== "" && !preferred && playerKey(p) === pref) {
+      preferred = p
+      if (p.isPlaying) return p
+    }
+
+    var candidate = makeCandidate(p)
+    if (candidate.isPlaying) {
+      if (!bestPlaying || compareCandidates(candidate, bestPlaying) < 0) {
+        bestPlaying = candidate
       }
+    }
+    if (!bestOverall || compareCandidates(candidate, bestOverall) < 0) {
+      bestOverall = candidate
     }
   }
 
-  if (preferred && preferred.isPlaying) return preferred
-
-  for (var j = 0; j < ordered.length; j++) {
-    if (ordered[j].isPlaying) return ordered[j]
-  }
-
+  if (bestPlaying) return bestPlaying.player
   if (preferred) return preferred
-  return ordered[0]
+  return bestOverall ? bestOverall.player : null
 }
 
-function extractPlayerInfo(player, fallbackPlayerName) {
+function extractPlayerInfo(player, fallbackPlayerName, includePanelDetails) {
+  var detailed = includePanelDetails !== false
   if (!player) {
     return {
       hasPlayer: false,
@@ -199,10 +312,10 @@ function extractPlayerInfo(player, fallbackPlayerName) {
 
   var title = sanitizePlainText(player.trackTitle, MAX_TITLE_LEN)
   var artist = sanitizePlainText(player.trackArtist, MAX_ARTIST_LEN)
-  var album = sanitizePlainText(player.trackAlbum, MAX_ALBUM_LEN)
+  var album = detailed ? sanitizePlainText(player.trackAlbum, MAX_ALBUM_LEN) : ""
   var identity = sanitizePlainText(player.identity || player.desktopEntry || fallbackPlayerName || "", MAX_IDENTITY_LEN)
-  var length = player.lengthSupported ? clampSeconds(player.length, MAX_DURATION_SEC) : 0
-  var position = player.positionSupported ? clampSeconds(player.position, length > 0 ? length : MAX_DURATION_SEC) : 0
+  var length = (detailed && player.lengthSupported) ? clampSeconds(player.length, MAX_DURATION_SEC) : 0
+  var position = (detailed && player.positionSupported) ? clampSeconds(player.position, length > 0 ? length : MAX_DURATION_SEC) : 0
 
   return {
     hasPlayer: true,
@@ -212,7 +325,7 @@ function extractPlayerInfo(player, fallbackPlayerName) {
     artist: artist,
     album: album,
     identity: identity,
-    artUrl: sanitizeArtUrl(player.trackArtUrl),
+    artUrl: detailed ? sanitizeArtUrl(player.trackArtUrl) : "",
     isPlaying: !!player.isPlaying,
     canPlay: !!player.canPlay,
     canPause: !!player.canPause,
@@ -220,18 +333,18 @@ function extractPlayerInfo(player, fallbackPlayerName) {
     canToggleOrPlayPause: canToggleOrPlayPause(player),
     canGoNext: !!player.canGoNext,
     canGoPrevious: !!player.canGoPrevious,
-    canSeek: !!player.canSeek,
-    canRaise: !!player.canRaise,
-    positionSupported: !!player.positionSupported,
-    lengthSupported: !!player.lengthSupported && length > 0,
+    canSeek: detailed && !!player.canSeek,
+    canRaise: detailed && !!player.canRaise,
+    positionSupported: detailed && !!player.positionSupported,
+    lengthSupported: detailed && !!player.lengthSupported && length > 0,
     position: position,
     length: length,
-    volumeSupported: !!player.volumeSupported,
-    volume: clampVolume(player.volume),
-    shuffleSupported: !!player.shuffleSupported,
-    shuffle: !!player.shuffle,
-    loopSupported: !!player.loopSupported,
-    loopState: Number(player.loopState) || 0
+    volumeSupported: detailed && !!player.volumeSupported,
+    volume: detailed ? clampVolume(player.volume) : 0,
+    shuffleSupported: detailed && !!player.shuffleSupported,
+    shuffle: detailed && !!player.shuffle,
+    loopSupported: detailed && !!player.loopSupported,
+    loopState: detailed ? (Number(player.loopState) || 0) : 0
   }
 }
 
@@ -320,12 +433,15 @@ function statusPayload(info, playerCount) {
 if (typeof module !== "undefined") {
   module.exports = {
     MAX_PLAYERS: MAX_PLAYERS,
+    MAX_SCAN_PLAYERS: MAX_SCAN_PLAYERS,
     MAX_TITLE_LEN: MAX_TITLE_LEN,
     MAX_ARTIST_LEN: MAX_ARTIST_LEN,
     MAX_ALBUM_LEN: MAX_ALBUM_LEN,
     MAX_IDENTITY_LEN: MAX_IDENTITY_LEN,
     MAX_TOOLTIP_LEN: MAX_TOOLTIP_LEN,
+    MAX_RAW_TEXT_LEN: MAX_RAW_TEXT_LEN,
     MAX_ART_URL_LEN: MAX_ART_URL_LEN,
+    MAX_ART_BYTES: MAX_ART_BYTES,
     MIN_LABEL_WIDTH: MIN_LABEL_WIDTH,
     MAX_LABEL_WIDTH: MAX_LABEL_WIDTH,
     DEFAULT_LABEL_WIDTH: DEFAULT_LABEL_WIDTH,
@@ -333,6 +449,8 @@ if (typeof module !== "undefined") {
     sanitizePlainText: sanitizePlainText,
     neutralizeMarkup: neutralizeMarkup,
     sanitizeArtUrl: sanitizeArtUrl,
+    artFilePath: artFilePath,
+    isAllowedArtStat: isAllowedArtStat,
     clampLabelWidth: clampLabelWidth,
     clampSeconds: clampSeconds,
     clampVolume: clampVolume,
@@ -342,7 +460,9 @@ if (typeof module !== "undefined") {
     canToggleOrPlayPause: canToggleOrPlayPause,
     hasTrackMetadata: hasTrackMetadata,
     hasAnyMetadata: hasAnyMetadata,
+    boundedPlayerList: boundedPlayerList,
     orderedPlayers: orderedPlayers,
+    countPlayers: countPlayers,
     selectActivePlayer: selectActivePlayer,
     extractPlayerInfo: extractPlayerInfo,
     formatBarLabel: formatBarLabel,

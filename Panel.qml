@@ -1,5 +1,6 @@
 import QtQuick
 import Quickshell
+import Quickshell.Io
 import Quickshell.Services.Mpris
 import qs.Commons
 import qs.Commons as Commons
@@ -30,32 +31,44 @@ Panel {
   readonly property bool showArtist: setting("showArtist", true) !== false
   readonly property bool hideWhenIdle: setting("hideWhenIdle", false) === true
 
-  // ---- reactive MPRIS state
+  // ---- reactive MPRIS state (bounded & coalesced)
   readonly property var allPlayers: Mpris.players ? Mpris.players.values : []
+  readonly property var observedPlayers: Model.boundedPlayerList(allPlayers)
   property string preferredPlayerKey: ""
   property int stateVersion: 0
   property real livePosition: 0
   property real wheelRemainder: 0
 
+  // Verified local artwork URL; only populated while the panel is open and
+  // after verifying the file is a regular file within MAX_ART_BYTES.
+  property string verifiedArtUrl: ""
+  property string checkedArtUrl: ""
+  property int artCheckSeq: 0
+  property bool artCheckQueued: false
+
   // Keyboard cursor over the player switcher list (-1 means transport focus).
   property bool cursorActive: false
   property int playerCursor: -1
 
-  readonly property var players: {
-    var _ = stateVersion
-    return Model.orderedPlayers(allPlayers)
-  }
-
+  // Single O(N) bounded scan — no sorting required to track the active player.
   readonly property var activePlayer: {
     var _ = stateVersion
     return Model.selectActivePlayer(allPlayers, preferredPlayerKey)
   }
 
-  readonly property var activeInfo: {
+  // Bounded top-K player switcher list — only computed while the panel is open.
+  readonly property var players: {
+    if (!opened) return []
     var _ = stateVersion
-    return Model.extractPlayerInfo(activePlayer, strings.t("panel.unknownPlayer"))
+    return Model.orderedPlayers(allPlayers)
   }
 
+  readonly property var activeInfo: {
+    var _ = stateVersion
+    return Model.extractPlayerInfo(activePlayer, strings.t("panel.unknownPlayer"), opened)
+  }
+
+  readonly property string candidateArtUrl: opened ? activeInfo.artUrl : ""
   readonly property bool hasPlayer: activeInfo.hasPlayer
   readonly property bool hasTrack: activeInfo.hasTrack
   readonly property bool showBarTrigger: hasPlayer || !hideWhenIdle
@@ -98,55 +111,148 @@ Panel {
     stateVersion += 1
   }
 
+  function scheduleStateRefresh() {
+    if (!stateCoalesceTimer.running) stateCoalesceTimer.start()
+  }
+
   function syncPosition() {
-    if (!activePlayer || !activeInfo.positionSupported) {
+    if (!opened || !activePlayer || !activeInfo.positionSupported) {
       livePosition = 0
       return
     }
     livePosition = Model.clampSeconds(activePlayer.position, activeInfo.length)
   }
 
+  function clearArtwork() {
+    artCheckSeq += 1
+    artCheckQueued = false
+    verifiedArtUrl = ""
+    checkedArtUrl = ""
+  }
+
+  function requestArtCheck() {
+    var candidate = candidateArtUrl
+    if (!opened || candidate === "") {
+      clearArtwork()
+      return
+    }
+    if (candidate === checkedArtUrl) return
+
+    artCheckSeq += 1
+    verifiedArtUrl = ""
+
+    if (artCheckProc.running) {
+      artCheckQueued = true
+      return
+    }
+
+    var filePath = Model.artFilePath(candidate)
+    if (filePath === "") {
+      checkedArtUrl = candidate
+      return
+    }
+
+    artCheckProc.pendingSeq = artCheckSeq
+    artCheckProc.pendingUrl = candidate
+    artCheckProc.command = ["stat", "-L", "-c", "%f|%s", "--", filePath]
+    artCheckProc.running = true
+  }
+
+  onCandidateArtUrlChanged: requestArtCheck()
+
   onActivePlayerChanged: {
-    syncPosition()
-    if (players.length <= 1) playerCursor = -1
+    if (opened) {
+      syncPosition()
+      if (players.length <= 1) playerCursor = -1
+    }
   }
 
   onOpenedChanged: {
     if (opened) {
+      stateCoalesceTimer.stop()
       cursorActive = false
       playerCursor = -1
+      bumpState()
       syncPosition()
+      requestArtCheck()
+    } else {
+      clearArtwork()
+      livePosition = 0
     }
   }
 
-  // Observe every live MPRIS player reactively; avoids polling when idle/closed.
+  // Coalesce bursts of MPRIS property signals into at most one update per 50ms.
+  Timer {
+    id: stateCoalesceTimer
+    interval: 50
+    repeat: false
+    onTriggered: root.bumpState()
+  }
+
+  // Verify local artwork is a regular file within MAX_ART_BYTES before Qt opens it.
+  // Never runs while the panel is closed.
+  Process {
+    id: artCheckProc
+    property int pendingSeq: 0
+    property string pendingUrl: ""
+
+    onRunningChanged: {
+      if (!running && root.artCheckQueued) {
+        root.artCheckQueued = false
+        Qt.callLater(root.requestArtCheck)
+      }
+    }
+
+    stdout: StdioCollector {
+      onStreamFinished: {
+        if (!root.opened) return
+        if (artCheckProc.pendingSeq !== root.artCheckSeq) return
+        if (artCheckProc.pendingUrl !== root.candidateArtUrl) return
+
+        root.checkedArtUrl = artCheckProc.pendingUrl
+        if (Model.isAllowedArtStat(text, Model.MAX_ART_BYTES)) {
+          root.verifiedArtUrl = artCheckProc.pendingUrl
+        } else {
+          root.verifiedArtUrl = ""
+        }
+      }
+    }
+  }
+
+  // Observe only bar-relevant signals on a bounded set of MPRIS players.
   Instantiator {
-    model: root.allPlayers
+    model: root.observedPlayers
     delegate: Connections {
       required property var modelData
       target: modelData
 
-      function onIsPlayingChanged() { root.bumpState(); root.syncPosition() }
-      function onPlaybackStateChanged() { root.bumpState(); root.syncPosition() }
-      function onTrackTitleChanged() { root.bumpState(); root.syncPosition() }
-      function onTrackArtistChanged() { root.bumpState() }
-      function onTrackAlbumChanged() { root.bumpState() }
-      function onTrackArtUrlChanged() { root.bumpState() }
-      function onIdentityChanged() { root.bumpState() }
-      function onDesktopEntryChanged() { root.bumpState() }
-      function onLoopStateChanged() { root.bumpState() }
-      function onShuffleChanged() { root.bumpState() }
-      function onVolumeChanged() { root.bumpState() }
-      function onPositionChanged() { root.syncPosition() }
-      function onLengthChanged() { root.bumpState(); root.syncPosition() }
-      function onCanPlayChanged() { root.bumpState() }
-      function onCanPauseChanged() { root.bumpState() }
-      function onCanTogglePlayingChanged() { root.bumpState() }
-      function onCanGoNextChanged() { root.bumpState() }
-      function onCanGoPreviousChanged() { root.bumpState() }
-      function onCanSeekChanged() { root.bumpState() }
-      function onCanRaiseChanged() { root.bumpState() }
+      function onIsPlayingChanged() { root.scheduleStateRefresh() }
+      function onTrackTitleChanged() { root.scheduleStateRefresh() }
+      function onTrackArtistChanged() { root.scheduleStateRefresh() }
+      function onIdentityChanged() { root.scheduleStateRefresh() }
+      function onDesktopEntryChanged() { root.scheduleStateRefresh() }
+      function onCanPlayChanged() { root.scheduleStateRefresh() }
+      function onCanPauseChanged() { root.scheduleStateRefresh() }
+      function onCanTogglePlayingChanged() { root.scheduleStateRefresh() }
     }
+  }
+
+  // Panel-only signals on the active player are only observed while open.
+  Connections {
+    target: root.opened ? root.activePlayer : null
+
+    function onPlaybackStateChanged() { root.scheduleStateRefresh(); root.syncPosition() }
+    function onTrackAlbumChanged() { root.scheduleStateRefresh() }
+    function onTrackArtUrlChanged() { root.scheduleStateRefresh() }
+    function onLoopStateChanged() { root.scheduleStateRefresh() }
+    function onShuffleChanged() { root.scheduleStateRefresh() }
+    function onVolumeChanged() { root.scheduleStateRefresh() }
+    function onPositionChanged() { root.syncPosition() }
+    function onLengthChanged() { root.scheduleStateRefresh(); root.syncPosition() }
+    function onCanGoNextChanged() { root.scheduleStateRefresh() }
+    function onCanGoPreviousChanged() { root.scheduleStateRefresh() }
+    function onCanSeekChanged() { root.scheduleStateRefresh() }
+    function onCanRaiseChanged() { root.scheduleStateRefresh() }
   }
 
   // Only ticks while the panel is open and media is actively playing.
@@ -242,6 +348,7 @@ Panel {
   function selectPlayerByKey(key) {
     if (!key) return false
     preferredPlayerKey = key
+    stateCoalesceTimer.stop()
     bumpState()
     syncPosition()
     return true
@@ -286,7 +393,10 @@ Panel {
     function playPause(): string { return root.togglePlayPause() ? "ok" : "unhandled" }
     function next(): string { return root.nextTrack() ? "ok" : "unhandled" }
     function previous(): string { return root.previousTrack() ? "ok" : "unhandled" }
-    function status(): string { return Model.statusPayload(root.activeInfo, root.players.length) }
+    function status(): string {
+      var info = Model.extractPlayerInfo(root.activePlayer, strings.t("panel.unknownPlayer"), true)
+      return Model.statusPayload(info, Model.countPlayers(root.allPlayers))
+    }
   }
 
   // ---- bar trigger
@@ -443,18 +553,30 @@ Panel {
             color: Style.normalFillFor(root.foreground, Commons.Color.accent)
             borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
-            SizedImage {
-              id: artImage
+            // Mounted only while the panel is open and after the local file
+            // passes regular-file & MAX_ART_BYTES verification. cache: false
+            // prevents accumulating textures as tracks change.
+            Loader {
+              id: artLoader
               anchors.fill: parent
               anchors.margins: Style.space(2)
-              crop: true
-              url: root.activeInfo.artUrl
-              visible: root.activeInfo.artUrl !== "" && status !== Image.Error
+              active: root.opened && root.verifiedArtUrl !== ""
+              sourceComponent: Image {
+                anchors.fill: parent
+                source: root.verifiedArtUrl
+                fillMode: Image.PreserveAspectCrop
+                clip: true
+                asynchronous: true
+                cache: false
+                smooth: true
+                sourceSize.width: Math.max(1, Math.ceil(artFrame.width * Screen.devicePixelRatio))
+                sourceSize.height: Math.max(1, Math.ceil(artFrame.height * Screen.devicePixelRatio))
+              }
             }
 
             PlainText {
               anchors.centerIn: parent
-              visible: !artImage.visible
+              visible: !artLoader.active || !artLoader.item || artLoader.item.status !== Image.Ready
               text: "󰝚"
               color: root.dim
               font.family: root.fontFamily
@@ -719,7 +841,7 @@ Panel {
 
               readonly property var info: {
                 var _ = root.stateVersion
-                return Model.extractPlayerInfo(modelData, strings.t("panel.unknownPlayer"))
+                return Model.extractPlayerInfo(modelData, strings.t("panel.unknownPlayer"), false)
               }
               readonly property bool selected: root.activeInfo.key !== "" && info.key === root.activeInfo.key
               readonly property bool hasCursor: root.cursorActive && root.playerCursor === index

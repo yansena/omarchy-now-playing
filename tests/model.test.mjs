@@ -24,6 +24,22 @@ test("neutralizeMarkup strips control chars, bounds length, and neutralizes mark
   assert.ok(bounded.endsWith("…"))
 })
 
+test("sanitizePlainText bounds huge raw strings before regex normalization", () => {
+  // 2 MB hostile metadata string with whitespace and control chars throughout
+  const huge = ("Track\x01   Name\n").repeat(160_000)
+  const start = performance.now()
+  const cleaned = Model.sanitizePlainText(huge, Model.MAX_TITLE_LEN)
+  const elapsedMs = performance.now() - start
+
+  assert.ok(cleaned.length <= Model.MAX_TITLE_LEN)
+  assert.ok(cleaned.endsWith("…"))
+  assert.ok(elapsedMs < 50, `expected bounded prefix scan (<50ms), took ${elapsedMs.toFixed(1)}ms`)
+
+  // Whitespace-padded huge string still yields empty when bounded prefix has no content
+  const hugeSpaces = " ".repeat(200_000) + "hidden"
+  assert.equal(Model.sanitizePlainText(hugeSpaces, 40), "")
+})
+
 test("formatBarTooltip neutralizes markup across title, artist, identity, and idle text", () => {
   const maliciousPlayer = {
     dbusName: "org.mpris.MediaPlayer2.evil",
@@ -60,14 +76,14 @@ test("formatButtonTooltip neutralizes dynamic raise-player and action tooltips",
   assert.ok(tip.includes("Spotify"))
 })
 
-test("sanitizeArtUrl allows safe local file:// URLs and rejects remote/traversal/malformed URLs", () => {
+test("sanitizeArtUrl and artFilePath allow safe local file:// URLs and reject unsafe/huge URLs", () => {
   assert.equal(
     Model.sanitizeArtUrl("file:///tmp/album-cover.png"),
     "file:///tmp/album-cover.png"
   )
   assert.equal(
-    Model.sanitizeArtUrl("file:///home/user/Music/cover%20art.jpg"),
-    "file:///home/user/Music/cover%20art.jpg"
+    Model.artFilePath("file:///home/user/Music/cover%20art.jpg"),
+    "/home/user/Music/cover art.jpg"
   )
 
   // Reject remote URLs, data/js URIs, traversal, query strings, control chars, oversized URLs
@@ -80,37 +96,72 @@ test("sanitizeArtUrl allows safe local file:// URLs and rejects remote/traversal
   assert.equal(Model.sanitizeArtUrl("file:///tmp/art.png?leak=1"), "")
   assert.equal(Model.sanitizeArtUrl("file:///tmp/art\n.png"), "")
   assert.equal(Model.sanitizeArtUrl("file:///" + "a".repeat(2000)), "")
+  assert.equal(Model.artFilePath("file:///tmp/%2e%2e/secret.png"), "")
 })
 
-test("extractPlayerInfo bounds oversized strings and invalid numeric values", () => {
-  const info = Model.extractPlayerInfo({
+test("isAllowedArtStat enforces regular file mode and MAX_ART_BYTES size cap", () => {
+  // Regular file (S_IFREG = 0x8000) within 5 MiB
+  assert.equal(Model.isAllowedArtStat("81a4|1024\n"), true)
+  assert.equal(Model.isAllowedArtStat(`81a4|${Model.MAX_ART_BYTES}`), true)
+
+  // Reject oversized or empty regular files
+  assert.equal(Model.isAllowedArtStat(`81a4|${Model.MAX_ART_BYTES + 1}`), false)
+  assert.equal(Model.isAllowedArtStat("81a4|0"), false)
+
+  // Reject non-regular files (FIFO 0x1000, char device 0x2000, dir 0x4000, block 0x6000, socket 0xc000)
+  assert.equal(Model.isAllowedArtStat("11a4|1024"), false)
+  assert.equal(Model.isAllowedArtStat("21b6|1024"), false)
+  assert.equal(Model.isAllowedArtStat("43ff|4096"), false)
+  assert.equal(Model.isAllowedArtStat("61b0|1024"), false)
+  assert.equal(Model.isAllowedArtStat("c1ed|1024"), false)
+
+  // Reject malformed output
+  assert.equal(Model.isAllowedArtStat(""), false)
+  assert.equal(Model.isAllowedArtStat("regular file|1024"), false)
+  assert.equal(Model.isAllowedArtStat("81a4|-5"), false)
+})
+
+test("extractPlayerInfo bounds oversized strings, invalid numerics, and skips panel-only work when closed", () => {
+  const player = {
     dbusName: "org.mpris.MediaPlayer2.spotify",
     identity: "S".repeat(300),
     trackTitle: "T".repeat(500),
     trackArtist: "A".repeat(500),
     trackAlbum: "B".repeat(500),
-    trackArtUrl: "https://example.invalid/cover.png",
+    trackArtUrl: "file:///tmp/cover.png",
     isPlaying: true,
     lengthSupported: true,
     length: Number.POSITIVE_INFINITY,
     positionSupported: true,
     position: -42,
     volumeSupported: true,
-    volume: 99
-  })
+    volume: 99,
+    shuffleSupported: true,
+    shuffle: true,
+    loopSupported: true,
+    loopState: 2
+  }
 
-  assert.ok(info.title.length <= Model.MAX_TITLE_LEN)
-  assert.ok(info.artist.length <= Model.MAX_ARTIST_LEN)
-  assert.ok(info.album.length <= Model.MAX_ALBUM_LEN)
-  assert.ok(info.identity.length <= Model.MAX_IDENTITY_LEN)
-  assert.equal(info.artUrl, "")
-  assert.equal(info.length, 0)
-  assert.equal(info.lengthSupported, false)
-  assert.equal(info.position, 0)
-  assert.equal(info.volume, 1)
+  const detailed = Model.extractPlayerInfo(player, "", true)
+  assert.ok(detailed.title.length <= Model.MAX_TITLE_LEN)
+  assert.ok(detailed.artist.length <= Model.MAX_ARTIST_LEN)
+  assert.ok(detailed.album.length <= Model.MAX_ALBUM_LEN)
+  assert.ok(detailed.identity.length <= Model.MAX_IDENTITY_LEN)
+  assert.equal(detailed.artUrl, "file:///tmp/cover.png")
+  assert.equal(detailed.length, 0)
+  assert.equal(detailed.lengthSupported, false)
+  assert.equal(detailed.position, 0)
+  assert.equal(detailed.volume, 1)
+
+  const compact = Model.extractPlayerInfo(player, "", false)
+  assert.equal(compact.artUrl, "", "must not populate artUrl while panel is closed")
+  assert.equal(compact.album, "", "must not process album while panel is closed")
+  assert.equal(compact.volumeSupported, false)
+  assert.equal(compact.shuffleSupported, false)
+  assert.equal(compact.loopSupported, false)
 })
 
-test("orderedPlayers prioritizes playing, track metadata, non-proxy, and caps player count", () => {
+test("orderedPlayers, countPlayers, and boundedPlayerList enforce bounds before sorting", () => {
   const proxyPlaying = {
     dbusName: "org.mpris.MediaPlayer2.playerctld",
     desktopEntry: "playerctld",
@@ -140,23 +191,43 @@ test("orderedPlayers prioritizes playing, track metadata, non-proxy, and caps pl
   assert.equal(ordered[1].dbusName, proxyPlaying.dbusName)
   assert.equal(ordered[2].dbusName, pausedWithTrack.dbusName)
 
-  const many = Array.from({ length: 40 }, (_, i) => ({
-    dbusName: `org.mpris.MediaPlayer2.p${i}`,
-    identity: `Player ${i}`,
-    trackTitle: `Track ${i}`,
-    isPlaying: false
-  }))
+  // Huge collection of 500 players is bounded at MAX_SCAN_PLAYERS and capped to MAX_PLAYERS
+  let getterHitsBeyondScan = 0
+  const many = Array.from({ length: 500 }, (_, i) => {
+    const entry = {
+      dbusName: `org.mpris.MediaPlayer2.p${String(i).padStart(3, "0")}`,
+      identity: `Player ${i}`,
+      trackTitle: `Track ${String(i).padStart(3, "0")}`,
+      isPlaying: false
+    }
+    if (i >= Model.MAX_SCAN_PLAYERS) {
+      return new Proxy(entry, {
+        get(target, prop) {
+          getterHitsBeyondScan += 1
+          return target[prop]
+        }
+      })
+    }
+    return entry
+  })
+
+  assert.equal(Model.boundedPlayerList(many).length, Model.MAX_SCAN_PLAYERS)
   assert.equal(Model.orderedPlayers(many).length, Model.MAX_PLAYERS)
+  assert.equal(Model.countPlayers(many), Model.MAX_PLAYERS)
+  assert.ok(Model.selectActivePlayer(many, "") !== null)
+  assert.equal(getterHitsBeyondScan, 0, "must never read metadata beyond MAX_SCAN_PLAYERS")
 })
 
-test("selectActivePlayer respects preferred player when playing or when all paused", () => {
+test("selectActivePlayer respects preferred player and picks best playing player without sorting", () => {
   const a = { dbusName: "org.mpris.MediaPlayer2.a", identity: "A", trackTitle: "One", isPlaying: false }
   const b = { dbusName: "org.mpris.MediaPlayer2.b", identity: "B", trackTitle: "Two", isPlaying: false }
+  const proxyPlaying = { dbusName: "org.mpris.MediaPlayer2.playerctld", desktopEntry: "playerctld", trackTitle: "Proxy", isPlaying: true }
+  const realPlaying = { dbusName: "org.mpris.MediaPlayer2.spotify", identity: "Spotify", trackTitle: "Real", isPlaying: true }
 
   assert.equal(Model.selectActivePlayer([a, b], Model.playerKey(b)), b)
-
-  const aPlaying = { ...a, isPlaying: true }
-  assert.equal(Model.selectActivePlayer([aPlaying, b], Model.playerKey(b)), aPlaying)
+  assert.equal(Model.selectActivePlayer([proxyPlaying, realPlaying, b], ""), realPlaying)
+  assert.equal(Model.selectActivePlayer([realPlaying, b], Model.playerKey(b)), realPlaying)
+  assert.equal(Model.selectActivePlayer([realPlaying, proxyPlaying], Model.playerKey(proxyPlaying)), proxyPlaying)
 })
 
 test("formatTime and nextLoopState handle edge cases and locale number formatting", () => {
@@ -173,7 +244,7 @@ test("formatTime and nextLoopState handle edge cases and locale number formattin
   assert.equal(Model.nextLoopState(enumObj.Track, enumObj), enumObj.None)
 })
 
-test("QML UI safety and motion audit: no bare Text elements and all animation durations use Style.duration()", () => {
+test("QML UI safety, motion, and background-resource audit", () => {
   const panelQml = fs.readFileSync(path.join(pluginDir, "Panel.qml"), "utf8")
   const plainTextQml = fs.readFileSync(path.join(pluginDir, "PlainText.qml"), "utf8")
 
@@ -191,6 +262,14 @@ test("QML UI safety and motion audit: no bare Text elements and all animation du
 
   // Must not read Omarchy's internal I18n.t() catalog
   assert.equal(/\bI18n\.tn?\s*\(/.test(panelQml), false, "Plugin must use strings.t()/tn(), not Commons.I18n.t()")
+
+  // Artwork must only load inside an opened-gated Loader with cache: false and verifiedArtUrl
+  assert.match(panelQml, /active:\s*root\.opened\s*&&\s*root\.verifiedArtUrl\s*!==\s*""/)
+  assert.match(panelQml, /cache:\s*false/)
+  assert.match(panelQml, /Model\.isAllowedArtStat\(/)
+
+  // Switcher players list must not compute while panel is closed
+  assert.match(panelQml, /if\s*\(!opened\)\s*return\s*\[\]/)
 })
 
 test("i18n catalogs contain every key referenced by Panel.qml", () => {
