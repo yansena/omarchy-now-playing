@@ -39,9 +39,11 @@ Panel {
   property real livePosition: 0
   property real wheelRemainder: 0
 
-  // Verified local artwork URL; only populated while the panel is open and
-  // after verifying the file is a regular file within MAX_ART_BYTES.
-  property string verifiedArtUrl: ""
+  // Verified raster artwork data URI read from a single opened file descriptor
+  // by bin/load-artwork.py (regular file, <= MAX_ART_BYTES, verified magic bytes).
+  // Only populated while the panel is open and cleared immediately on close.
+  readonly property string artLoaderScript: Model.artFilePath(String(Qt.resolvedUrl("bin/load-artwork.py")))
+  property string verifiedArtDataUrl: ""
   property string checkedArtUrl: ""
   property int artCheckSeq: 0
   property bool artCheckQueued: false
@@ -126,7 +128,7 @@ Panel {
   function clearArtwork() {
     artCheckSeq += 1
     artCheckQueued = false
-    verifiedArtUrl = ""
+    verifiedArtDataUrl = ""
     checkedArtUrl = ""
   }
 
@@ -139,7 +141,7 @@ Panel {
     if (candidate === checkedArtUrl) return
 
     artCheckSeq += 1
-    verifiedArtUrl = ""
+    verifiedArtDataUrl = ""
 
     if (artCheckProc.running) {
       artCheckQueued = true
@@ -147,14 +149,14 @@ Panel {
     }
 
     var filePath = Model.artFilePath(candidate)
-    if (filePath === "") {
+    if (filePath === "" || artLoaderScript === "") {
       checkedArtUrl = candidate
       return
     }
 
     artCheckProc.pendingSeq = artCheckSeq
     artCheckProc.pendingUrl = candidate
-    artCheckProc.command = ["stat", "-L", "-c", "%f|%s", "--", filePath]
+    artCheckProc.command = ["/usr/bin/python3", artLoaderScript, filePath, String(Model.MAX_ART_BYTES)]
     artCheckProc.running = true
   }
 
@@ -189,8 +191,9 @@ Panel {
     onTriggered: root.bumpState()
   }
 
-  // Verify local artwork is a regular file within MAX_ART_BYTES before Qt opens it.
-  // Never runs while the panel is closed.
+  // Open the local artwork path once, enforce S_ISREG + MAX_ART_BYTES + raster
+  // magic bytes on that exact fd, and emit a bounded data: URI for Qt to decode
+  // directly (no second open of the path, so no TOCTOU). Never runs while closed.
   Process {
     id: artCheckProc
     property int pendingSeq: 0
@@ -210,11 +213,7 @@ Panel {
         if (artCheckProc.pendingUrl !== root.candidateArtUrl) return
 
         root.checkedArtUrl = artCheckProc.pendingUrl
-        if (Model.isAllowedArtStat(text, Model.MAX_ART_BYTES)) {
-          root.verifiedArtUrl = artCheckProc.pendingUrl
-        } else {
-          root.verifiedArtUrl = ""
-        }
+        root.verifiedArtDataUrl = Model.sanitizeArtDataUrl(text)
       }
     }
   }
@@ -553,17 +552,18 @@ Panel {
             color: Style.normalFillFor(root.foreground, Commons.Color.accent)
             borderSpec: Border.controlSpec("normal", root.foreground, Commons.Color.accent)
 
-            // Mounted only while the panel is open and after the local file
-            // passes regular-file & MAX_ART_BYTES verification. cache: false
-            // prevents accumulating textures as tracks change.
+            // Mounted only while the panel is open and after bin/load-artwork.py
+            // verifies & reads bounded raster bytes from a single opened fd.
+            // Qt decodes the verified data: URI directly (never re-opening the
+            // filesystem path), and cache: false prevents retaining textures.
             Loader {
               id: artLoader
               anchors.fill: parent
               anchors.margins: Style.space(2)
-              active: root.opened && root.verifiedArtUrl !== ""
+              active: root.opened && root.verifiedArtDataUrl !== ""
               sourceComponent: Image {
                 anchors.fill: parent
-                source: root.verifiedArtUrl
+                source: root.verifiedArtDataUrl
                 fillMode: Image.PreserveAspectCrop
                 clip: true
                 asynchronous: true

@@ -1,7 +1,9 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
+import { execFileSync } from "node:child_process"
 import { createRequire } from "node:module"
 
 const require = createRequire(import.meta.url)
@@ -99,26 +101,75 @@ test("sanitizeArtUrl and artFilePath allow safe local file:// URLs and reject un
   assert.equal(Model.artFilePath("file:///tmp/%2e%2e/secret.png"), "")
 })
 
-test("isAllowedArtStat enforces regular file mode and MAX_ART_BYTES size cap", () => {
-  // Regular file (S_IFREG = 0x8000) within 5 MiB
-  assert.equal(Model.isAllowedArtStat("81a4|1024\n"), true)
-  assert.equal(Model.isAllowedArtStat(`81a4|${Model.MAX_ART_BYTES}`), true)
+test("sanitizeArtDataUrl accepts bounded raster data URIs and rejects SVG, file, remote, and oversized URIs", () => {
+  const pngData = "data:image/png;base64,iVBORw0KGgo="
+  const jpegData = "data:image/jpeg;base64,/9j/4AAQ"
+  assert.equal(Model.sanitizeArtDataUrl(pngData), pngData)
+  assert.equal(Model.sanitizeArtDataUrl(jpegData), jpegData)
 
-  // Reject oversized or empty regular files
-  assert.equal(Model.isAllowedArtStat(`81a4|${Model.MAX_ART_BYTES + 1}`), false)
-  assert.equal(Model.isAllowedArtStat("81a4|0"), false)
+  // Reject SVG, file://, remote URLs, whitespace, malformed base64, oversized payloads
+  assert.equal(Model.sanitizeArtDataUrl("data:image/svg+xml;base64,PHN2Zy8+"), "")
+  assert.equal(Model.sanitizeArtDataUrl("file:///tmp/cover.png"), "")
+  assert.equal(Model.sanitizeArtDataUrl("https://example.invalid/cover.png"), "")
+  assert.equal(Model.sanitizeArtDataUrl("data:image/png;base64,not valid!"), "")
+  assert.equal(Model.sanitizeArtDataUrl("data:image/png;base64," + "A".repeat(100), 64), "")
+  assert.equal(Model.sanitizeArtDataUrl(""), "")
+})
 
-  // Reject non-regular files (FIFO 0x1000, char device 0x2000, dir 0x4000, block 0x6000, socket 0xc000)
-  assert.equal(Model.isAllowedArtStat("11a4|1024"), false)
-  assert.equal(Model.isAllowedArtStat("21b6|1024"), false)
-  assert.equal(Model.isAllowedArtStat("43ff|4096"), false)
-  assert.equal(Model.isAllowedArtStat("61b0|1024"), false)
-  assert.equal(Model.isAllowedArtStat("c1ed|1024"), false)
+test("bin/load-artwork.py validates regular file, size limit, and raster magic bytes on a single opened fd", () => {
+  const scriptPath = path.join(pluginDir, "bin/load-artwork.py")
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "now-playing-art-"))
 
-  // Reject malformed output
-  assert.equal(Model.isAllowedArtStat(""), false)
-  assert.equal(Model.isAllowedArtStat("regular file|1024"), false)
-  assert.equal(Model.isAllowedArtStat("81a4|-5"), false)
+  try {
+    const runLoader = (filePath, maxBytes) => {
+      const args = [scriptPath, filePath]
+      if (maxBytes !== undefined) args.push(String(maxBytes))
+      try {
+        const stdout = execFileSync("/usr/bin/python3", args, {
+          encoding: "utf8",
+          timeout: 3000
+        })
+        return { ok: true, stdout }
+      } catch (err) {
+        return { ok: false, stdout: String(err.stdout || "") }
+      }
+    }
+
+    // Valid PNG (magic header + payload)
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02])
+    const pngPath = path.join(tmpDir, "cover.png")
+    fs.writeFileSync(pngPath, pngBytes)
+    const pngRes = runLoader(pngPath, 1024)
+    assert.equal(pngRes.ok, true)
+    assert.equal(pngRes.stdout, `data:image/png;base64,${pngBytes.toString("base64")}`)
+    assert.equal(Model.sanitizeArtDataUrl(pngRes.stdout), pngRes.stdout)
+
+    // Oversized by 1 byte -> rejected
+    const oversizedRes = runLoader(pngPath, pngBytes.length - 1)
+    assert.equal(oversizedRes.ok, false)
+    assert.equal(oversizedRes.stdout, "")
+
+    // SVG / text masquerading as .png -> rejected
+    const svgPath = path.join(tmpDir, "fake.png")
+    fs.writeFileSync(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    assert.equal(runLoader(svgPath, 1024).ok, false)
+
+    // Empty file -> rejected
+    const emptyPath = path.join(tmpDir, "empty.png")
+    fs.writeFileSync(emptyPath, "")
+    assert.equal(runLoader(emptyPath, 1024).ok, false)
+
+    // Directory & char device -> rejected without hanging
+    assert.equal(runLoader(tmpDir, 1024).ok, false)
+    assert.equal(runLoader("/dev/zero", 1024).ok, false)
+
+    // Named pipe (FIFO) -> rejected immediately via O_NONBLOCK + S_ISREG without blocking
+    const fifoPath = path.join(tmpDir, "trap.fifo")
+    execFileSync("mkfifo", [fifoPath])
+    assert.equal(runLoader(fifoPath, 1024).ok, false)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 })
 
 test("extractPlayerInfo bounds oversized strings, invalid numerics, and skips panel-only work when closed", () => {
@@ -263,10 +314,13 @@ test("QML UI safety, motion, and background-resource audit", () => {
   // Must not read Omarchy's internal I18n.t() catalog
   assert.equal(/\bI18n\.tn?\s*\(/.test(panelQml), false, "Plugin must use strings.t()/tn(), not Commons.I18n.t()")
 
-  // Artwork must only load inside an opened-gated Loader with cache: false and verifiedArtUrl
-  assert.match(panelQml, /active:\s*root\.opened\s*&&\s*root\.verifiedArtUrl\s*!==\s*""/)
+  // Artwork must only load inside an opened-gated Loader with cache: false and
+  // single-fd verified data URI from bin/load-artwork.py (never re-opening a path in Qt)
+  assert.match(panelQml, /active:\s*root\.opened\s*&&\s*root\.verifiedArtDataUrl\s*!==\s*""/)
+  assert.match(panelQml, /source:\s*root\.verifiedArtDataUrl/)
   assert.match(panelQml, /cache:\s*false/)
-  assert.match(panelQml, /Model\.isAllowedArtStat\(/)
+  assert.match(panelQml, /Model\.sanitizeArtDataUrl\(/)
+  assert.match(panelQml, /bin\/load-artwork\.py/)
 
   // Switcher players list must not compute while panel is closed
   assert.match(panelQml, /if\s*\(!opened\)\s*return\s*\[\]/)

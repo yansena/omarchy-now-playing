@@ -8,7 +8,8 @@ var MAX_KEY_LEN = 160
 var MAX_TOOLTIP_LEN = 260
 var MAX_RAW_TEXT_LEN = 1024
 var MAX_ART_URL_LEN = 1024
-var MAX_ART_BYTES = 5 * 1024 * 1024
+var MAX_ART_BYTES = 2 * 1024 * 1024
+var MAX_ART_DATA_URL_LEN = Math.ceil(MAX_ART_BYTES * 4 / 3) + 64
 var MIN_LABEL_WIDTH = 60
 var MAX_LABEL_WIDTH = 400
 var DEFAULT_LABEL_WIDTH = 180
@@ -85,22 +86,16 @@ function artFilePath(rawUrl) {
   }
 }
 
-// Validate `stat -L -c '%f|%s' -- <path>` output: requires a regular file
-// (POSIX S_IFREG === 0x8000) with size in (0, maxBytes].
-function isAllowedArtStat(rawOutput, maxBytes) {
-  if (typeof rawOutput !== "string") return false
-  var line = rawOutput.slice(0, 64).trim()
-  var match = line.match(/^([0-9a-fA-F]{1,8})\|([0-9]{1,15})$/)
-  if (!match) return false
-
-  var mode = parseInt(match[1], 16)
-  var bytes = Number(match[2])
-  var cap = (typeof maxBytes === "number" && isFinite(maxBytes) && maxBytes > 0)
-    ? Math.floor(maxBytes)
-    : MAX_ART_BYTES
-
-  if ((mode & 0xf000) !== 0x8000) return false
-  return isFinite(bytes) && bytes > 0 && bytes <= cap
+// Validate bounded raster data: URI emitted by bin/load-artwork.py from a
+// single opened file descriptor (eliminates TOCTOU between check and decode).
+function sanitizeArtDataUrl(rawDataUrl, maxLen) {
+  if (typeof rawDataUrl !== "string") return ""
+  var cap = (typeof maxLen === "number" && isFinite(maxLen) && maxLen > 0)
+    ? Math.floor(maxLen)
+    : MAX_ART_DATA_URL_LEN
+  if (rawDataUrl.length === 0 || rawDataUrl.length > cap) return ""
+  if (!/^data:image\/(png|jpeg|webp|gif|bmp);base64,[A-Za-z0-9+/]+=*$/.test(rawDataUrl)) return ""
+  return rawDataUrl
 }
 
 function clampLabelWidth(value) {
@@ -442,6 +437,7 @@ if (typeof module !== "undefined") {
     MAX_RAW_TEXT_LEN: MAX_RAW_TEXT_LEN,
     MAX_ART_URL_LEN: MAX_ART_URL_LEN,
     MAX_ART_BYTES: MAX_ART_BYTES,
+    MAX_ART_DATA_URL_LEN: MAX_ART_DATA_URL_LEN,
     MIN_LABEL_WIDTH: MIN_LABEL_WIDTH,
     MAX_LABEL_WIDTH: MAX_LABEL_WIDTH,
     DEFAULT_LABEL_WIDTH: DEFAULT_LABEL_WIDTH,
@@ -450,7 +446,7 @@ if (typeof module !== "undefined") {
     neutralizeMarkup: neutralizeMarkup,
     sanitizeArtUrl: sanitizeArtUrl,
     artFilePath: artFilePath,
-    isAllowedArtStat: isAllowedArtStat,
+    sanitizeArtDataUrl: sanitizeArtDataUrl,
     clampLabelWidth: clampLabelWidth,
     clampSeconds: clampSeconds,
     clampVolume: clampVolume,
